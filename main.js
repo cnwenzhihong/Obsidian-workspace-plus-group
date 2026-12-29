@@ -4614,6 +4614,8 @@ class WorkspacesPlus extends obsidian.Plugin {
     onunload() {
         this.flushExplorerFoldState();
         this.disconnectExplorerFoldObservers();
+        this._folderFocusDisposed = true;
+        this.clearFolderFocusClasses();
         if (this.settings.workspaceSettings) {
             let combinedSettings = this.mergeGlobalSettings();
             this.applySettings(combinedSettings);
@@ -5030,38 +5032,81 @@ class WorkspacesPlus extends obsidian.Plugin {
                 new obsidian.Notice(t("folder-focus-cleared"));
         });
     }
+    getFileExplorerViews() {
+        return this.app.workspace.getLeavesOfType("file-explorer")
+            .map(leaf => leaf.view).filter(view => view?.containerEl);
+    }
     getFileExplorerContainers() {
-        const leaves = this.app.workspace.getLeavesOfType("file-explorer");
-        return leaves
-            .map(leaf => { var _a; return (_a = leaf.view) === null || _a === void 0 ? void 0 : _a.containerEl; })
-            .filter(container => container);
+        return this.getFileExplorerViews().map(view => view.containerEl);
     }
     clearFolderFocusClasses() {
-        for (const container of this.getFileExplorerContainers()) {
-            container.classList.remove("workspace-plus-group-folder-focus");
+        this._applyingFolderFocus = null;
+        for (const view of this.getFileExplorerViews())
+            this.updateFolderFocusRows(view, "");
+    }
+    // As reported by @rahozr1-hub in #2, virtual scrolling detaches rows but retains their layout.
+    updateFolderFocusRows(view, focusPath) {
+        const container = view.containerEl;
+        const prefix = "workspace-plus-group-folder-focus";
+        const active = !!focusPath;
+        let changed = false;
+        const toggle = (el, name, enabled) => {
+            if (el.classList.contains(name) !== enabled) {
+                el.classList.toggle(name, enabled);
+                changed = true;
+            }
+        };
+        toggle(container, prefix, active);
+        if (active) {
+            if (container.dataset.folderFocusPath !== focusPath)
+                container.dataset.folderFocusPath = focusPath;
+        } else {
             delete container.dataset.folderFocusPath;
-            container.querySelectorAll(".workspace-plus-group-folder-focus-hidden, .workspace-plus-group-folder-focus-ancestor, .workspace-plus-group-folder-focus-target").forEach(el => {
-                el.classList.remove("workspace-plus-group-folder-focus-hidden", "workspace-plus-group-folder-focus-ancestor", "workspace-plus-group-folder-focus-target");
-            });
+        }
+        for (const [key, item] of Object.entries(view.fileItems || {})) {
+            if (!item?.el?.classList) continue;
+            const path = item.file?.path ?? key;
+            const target = active && path === focusPath;
+            const ancestor = active && !target && (!path || path === "/" || focusPath.startsWith(path + "/"));
+            const descendant = focusPath === "/" || path.startsWith(focusPath + "/");
+            toggle(item.el, prefix + "-target", target);
+            toggle(item.el, prefix + "-ancestor", ancestor);
+            toggle(item.el, prefix + "-hidden", active && !target && !ancestor && !descendant);
+        }
+        if (!active) {
+            // Also clean mounted rows without a registry entry, including legacy explorers.
+            for (const el of container.querySelectorAll(`.${prefix}-hidden, .${prefix}-ancestor, .${prefix}-target`)) {
+                el.classList.remove(prefix + "-hidden", prefix + "-ancestor", prefix + "-target");
+                changed = true;
+            }
+        }
+        const scroll = view.tree?.infinityScroll;
+        if (changed && typeof scroll?.invalidateAll === "function") {
+            for (const item of Object.values(view.fileItems || {})) {
+                if (item?.info) item.info.computed = false;
+            }
+            scroll.invalidateAll();
         }
     }
     applyFolderFocus() {
-        // Prevent re-entrant calls triggered by layout-change feedback loop.
-        // applyFolderFocusToDom modifies CSS classes → layout-change event →
-        // onLayoutChange → debouncedApplyFolderFocus → applyFolderFocus again.
-        if (this._applyingFolderFocus) return;
-        this._applyingFolderFocus = true;
-        setTimeout(() => { this._applyingFolderFocus = false; }, 600);
+        if (this._folderFocusDisposed) return;
         const focusPath = this.getActiveFolderFocusPath();
-        this.clearFolderFocusClasses();
-        if (!focusPath)
+        if (!focusPath) {
+            this.clearFolderFocusClasses();
             return;
+        }
+        // Block layout-change feedback for this folder, but let a workspace switch take effect.
+        if (this._applyingFolderFocus?.path === focusPath) return;
         const folder = this.app.vault.getAbstractFileByPath(focusPath);
         if (!(folder instanceof obsidian.TFolder)) {
             this.clearActiveFolderFocusPath(false);
             new obsidian.Notice(t("folder-focus-missing") + focusPath);
             return;
         }
+        // A path alone can't distinguish an old retry after switching A → B → A.
+        const request = { path: focusPath };
+        this._applyingFolderFocus = request;
+        const isCurrent = () => this._applyingFolderFocus === request && this.getActiveFolderFocusPath() === focusPath;
         this.expandFocusedFolderInViews(folder);
         for (const leaf of this.app.workspace.getLeavesOfType("file-explorer")) {
             const view = leaf.view;
@@ -5082,7 +5127,7 @@ class WorkspacesPlus extends obsidian.Plugin {
         // attempts to win the race condition.
         const scrollToFocusedContent = () => {
             // Guard: skip if focus has changed since this was scheduled
-            if (this.getActiveFolderFocusPath() !== focusPath) return;
+            if (!isCurrent()) return;
             for (const container of this.getFileExplorerContainers()) {
                 const targetFolder = this.getFileExplorerFolderElement(container, focusPath);
                 if (!targetFolder) continue;
@@ -5108,17 +5153,28 @@ class WorkspacesPlus extends obsidian.Plugin {
         setTimeout(scrollToFocusedContent, 50);
         for (const delay of [100, 300, 600]) {
             window.setTimeout(() => {
-                if (this.getActiveFolderFocusPath() === focusPath) {
+                if (isCurrent()) {
                     this.applyFolderFocusToDom(focusPath, folder);
                     // Re-scroll at 100ms and 300ms only (skip 600ms - user may have scrolled)
                     if (delay <= 300) scrollToFocusedContent();
                 }
             }, delay);
         }
+        setTimeout(() => {
+            if (this._applyingFolderFocus === request) this._applyingFolderFocus = null;
+        }, 600);
     }
     applyFolderFocusToDom(focusPath, folder) {
         let applied = false;
-        for (const container of this.getFileExplorerContainers()) {
+        for (const view of this.getFileExplorerViews()) {
+            if (view.fileItems?.[focusPath]?.el && typeof view.tree?.infinityScroll?.invalidateAll === "function") {
+                this.updateFolderFocusRows(view, focusPath);
+                applied = true;
+                continue;
+            }
+            const container = view.containerEl;
+            if (container.dataset.folderFocusPath && container.dataset.folderFocusPath !== focusPath)
+                this.updateFolderFocusRows(view, "");
             const targetFolder = this.getFileExplorerFolderElement(container, focusPath);
             if (!targetFolder)
                 continue;
